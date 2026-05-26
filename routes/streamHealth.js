@@ -1,64 +1,79 @@
 // routes/streamHealth.js
 //
-// Stream URL health tracking — two endpoints:
+// Stream URL health tracking — stores health stats directly inside each
+// streamUrls[] element of the channel document. No separate collection.
 //
 //   POST /api/channels/:channelId/stream-report
-//     Frontend fires this whenever a URL succeeds, errors, or stalls.
-//     Updates per-URL counters and recomputes isDead + score.
+//     Called by the frontend after every stream attempt.
+//     Increments counters on the matching streamUrls element and
+//     recomputes isDead + score in place.
 //
 //   GET  /api/channels/:channelId/stream-health
-//     Returns a { [url]: { isDead, score, attempts, successes } } map.
-//     VideoPlayer fetches this once per channel load and sorts its URL
-//     list so high-score (live) sources are tried first and dead sources
-//     are skipped entirely.
+//     Returns { [url]: { isDead, score, attempts, successes } } — the
+//     exact same shape StreamHealthService.ts already expects.
+//     No frontend changes required.
 //
-// Scoring formula (0–100):
-//   base  = (successes / attempts) × 80        → up to 80 pts for reliability
-//   stall = (stalls    / attempts) × 20        → up to -20 pts for buffering
-//   bonus = +15 if last success < 2 h ago      → freshness reward
+// ─── Scoring formula (0–100) ──────────────────────────────────────────────────
+//   base  = (successes / attempts) × 80   → up to 80 pts for reliability
+//   stall = (stalls    / attempts) × 20   → up to −20 pts for buffering
+//   bonus = +15 if last success < 2 h ago
 //           + 5 if last success < 24 h ago
 //
-// Dead rule:
+// ─── Dead rule ────────────────────────────────────────────────────────────────
 //   isDead = attempts ≥ MIN_ATTEMPTS && successes === 0
 //   MIN_ATTEMPTS = 5  (need a credible sample before condemning a URL)
 //
-// NOTE: channelId is stored as a plain string (not ObjectId) so the route
-//       works whether the caller sends a hex ObjectId string or any other id.
+// ─── Health fields written to each streamUrls element ────────────────────────
+//   attempts      number   total play attempts
+//   successes     number   successful plays
+//   errors        number   hard errors
+//   stalls        number   buffering / stall events
+//   totalStallMs  number   cumulative stall duration
+//   lastAttemptAt Date
+//   lastSuccessAt Date
+//   isDead        boolean
+//   score         number   0–100
 // ─────────────────────────────────────────────────────────────────────────────
 
 'use strict';
 
-const { Router } = require('express');
-const crypto     = require('crypto');
+const { Router }   = require('express');
+const { ObjectId } = require('mongodb');
 
 const router = Router();
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
-const COLL         = 'urlStats';
-const MIN_ATTEMPTS = 5;   // minimum tries before a URL can be declared dead
+const COLL         = 'channels';
+const MIN_ATTEMPTS = 5;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-/** Stable 16-char fingerprint for a URL — used as a compound-key component. */
-function urlHash(url) {
-  return crypto.createHash('sha1').update(url).digest('hex').slice(0, 16);
+/**
+ * Build a MongoDB _id query that works whether channelId is a hex ObjectId
+ * string (e.g. "69f8c4996e77e415e2a34208") or a plain string.
+ */
+function buildIdQuery(channelId) {
+  if (ObjectId.isValid(channelId) && String(new ObjectId(channelId)) === channelId) {
+    return { _id: new ObjectId(channelId) };
+  }
+  return { _id: channelId };
 }
 
 /**
- * Compute a 0–100 health score from raw counters.
- * Unknown / brand-new URLs return 50 (neutral, tried before known sources).
+ * Compute a 0–100 health score from raw counters on a streamUrls element.
+ * Returns 50 (neutral) for brand-new URLs with no recorded attempts.
  */
 function calcScore({ attempts = 0, successes = 0, stalls = 0, lastSuccessAt } = {}) {
   if (attempts === 0) return 50;
 
-  let score = (successes / attempts) * 80;
-  score    -= (stalls    / attempts) * 20;
+  let score  = (successes / attempts) * 80;
+  score     -= (stalls    / attempts) * 20;
 
   if (lastSuccessAt) {
     const ageMs = Date.now() - new Date(lastSuccessAt).getTime();
-    if      (ageMs < 2  * 3_600_000) score += 15;   // < 2 h
-    else if (ageMs < 24 * 3_600_000) score += 5;    // < 24 h
+    if      (ageMs < 2  * 3_600_000) score += 15;   // < 2 h  → freshness bonus
+    else if (ageMs < 24 * 3_600_000) score += 5;    // < 24 h → smaller bonus
   }
 
   return Math.max(0, Math.min(100, Math.round(score)));
@@ -67,17 +82,20 @@ function calcScore({ attempts = 0, successes = 0, stalls = 0, lastSuccessAt } = 
 // ─── POST /api/channels/:channelId/stream-report ──────────────────────────────
 //
 //  Body (JSON):
-//    url            string   — the exact URL that was attempted
-//    outcome        string   — "success" | "error" | "stall"
-//    stallDurationMs number  — only relevant when outcome = "stall"
+//    url             string   — exact URL that was attempted
+//    outcome         string   — "success" | "error" | "stall"
+//    stallDurationMs number   — cumulative stall ms (only for "stall")
 
 router.post('/:channelId/stream-report', async (req, res) => {
   try {
     const db = req.app.locals.db;
-    const { channelId } = req.params;
+    const { channelId }                         = req.params;
     const { url, outcome, stallDurationMs = 0 } = req.body ?? {};
 
-    // ── Validate ──────────────────────────────────────────────────────────────
+    // ── Input validation ──────────────────────────────────────────────────────
+    if (!channelId) {
+      return res.status(400).json({ error: '`channelId` is required' });
+    }
     if (!url || typeof url !== 'string') {
       return res.status(400).json({ error: '`url` (string) is required' });
     }
@@ -85,104 +103,120 @@ router.post('/:channelId/stream-report', async (req, res) => {
       return res.status(400).json({ error: '`outcome` must be "success", "error", or "stall"' });
     }
 
-    const hash = urlHash(url);
-    const now  = new Date();
+    const now = new Date();
 
-    // ── Build $inc fields ─────────────────────────────────────────────────────
-    const inc = { attempts: 1 };
+    // ── Build $inc ────────────────────────────────────────────────────────────
+    const inc = { 'streamUrls.$[elem].attempts': 1 };
+
     if (outcome === 'success') {
-      inc.successes = 1;
+      inc['streamUrls.$[elem].successes'] = 1;
     } else if (outcome === 'error') {
-      inc.errors = 1;
+      inc['streamUrls.$[elem].errors'] = 1;
     } else {
       // stall
-      inc.stalls      = 1;
-      inc.totalStallMs = Number(stallDurationMs) || 0;
+      inc['streamUrls.$[elem].stalls']       = 1;
+      inc['streamUrls.$[elem].totalStallMs'] = Number(stallDurationMs) || 0;
     }
 
-    // ── Build $set fields ─────────────────────────────────────────────────────
-    const set = { lastAttemptAt: now };
-    if (outcome === 'success') set.lastSuccessAt = now;
+    // ── Build $set ────────────────────────────────────────────────────────────
+    const set = { 'streamUrls.$[elem].lastAttemptAt': now };
+    if (outcome === 'success') {
+      set['streamUrls.$[elem].lastSuccessAt'] = now;
+    }
 
-    // ── Upsert the stats document ─────────────────────────────────────────────
-    await db.collection(COLL).updateOne(
-      { channelId, urlHash: hash },
-      {
-        $inc:         inc,
-        $set:         set,
-        $setOnInsert: { url, channelId, urlHash: hash, createdAt: now },
-      },
-      { upsert: true },
+    // ── Step 1 — atomically increment counters on the matching URL ────────────
+    const updateResult = await db.collection(COLL).updateOne(
+      { ...buildIdQuery(channelId), 'streamUrls.url': url },
+      { $inc: inc, $set: set },
+      { arrayFilters: [{ 'elem.url': url }] },
     );
 
-    // ── Re-read to get fresh totals, then recompute isDead + score ────────────
-    const doc = await db.collection(COLL).findOne({ channelId, urlHash: hash });
+    if (updateResult.matchedCount === 0) {
+      return res.status(404).json({ error: 'Channel not found or URL not in streamUrls' });
+    }
 
-    const isDead = (doc.attempts ?? 0) >= MIN_ATTEMPTS && (doc.successes ?? 0) === 0;
-    const score  = calcScore(doc);
+    // ── Step 2 — re-read the updated element to get fresh totals ─────────────
+    const channel = await db.collection(COLL).findOne(
+      { ...buildIdQuery(channelId), 'streamUrls.url': url },
+      { projection: { 'streamUrls': { $elemMatch: { url } } } },
+    );
+
+    const urlStat = channel?.streamUrls?.[0] ?? {};
+
+    // ── Step 3 — recompute isDead + score and write back ──────────────────────
+    const isDead = (urlStat.attempts ?? 0) >= MIN_ATTEMPTS && (urlStat.successes ?? 0) === 0;
+    const score  = calcScore(urlStat);
 
     await db.collection(COLL).updateOne(
-      { channelId, urlHash: hash },
-      { $set: { isDead, score } },
+      { ...buildIdQuery(channelId), 'streamUrls.url': url },
+      { $set: {
+          'streamUrls.$[elem].isDead': isDead,
+          'streamUrls.$[elem].score':  score,
+      }},
+      { arrayFilters: [{ 'elem.url': url }] },
     );
 
     console.log(
-      `[streamHealth] ch=${channelId} outcome=${outcome} isDead=${isDead} score=${score} ` +
-      `attempts=${doc.attempts} successes=${doc.successes ?? 0} url=${url.slice(0, 80)}…`,
+      `[streamHealth] ch=${channelId} outcome=${outcome} isDead=${isDead} score=${score}` +
+      ` attempts=${urlStat.attempts ?? 0} successes=${urlStat.successes ?? 0}` +
+      ` url=${url.slice(0, 80)}`,
     );
 
     return res.json({ ok: true, isDead, score });
 
-  } catch (e) {
-    console.error('[streamHealth] POST /stream-report error:', e);
-    return res.status(500).json({ error: 'internal server error' });
+  } catch (err) {
+    console.error('[streamHealth] POST /stream-report error:', err);
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 // ─── GET /api/channels/:channelId/stream-health ───────────────────────────────
 //
-//  Returns:
+//  Returns the exact shape StreamHealthService.ts already expects:
 //    {
 //      "https://...": { isDead: false, score: 87, attempts: 23, successes: 20 },
-//      "https://...": { isDead: true,  score:  0, attempts: 7,  successes:  0 },
+//      "https://...": { isDead: true,  score:  0, attempts:  7, successes:  0 },
 //      ...
 //    }
+//
+//  Unknown / never-attempted URLs get score: 50, isDead: false as defaults
+//  (consistent with how StreamHealthService.sort() treats unseen URLs).
 
 router.get('/:channelId/stream-health', async (req, res) => {
   try {
     const db = req.app.locals.db;
     const { channelId } = req.params;
 
-    const docs = await db.collection(COLL)
-      .find({ channelId }, { projection: { url: 1, isDead: 1, score: 1, attempts: 1, successes: 1 } })
-      .toArray();
+    if (!channelId) {
+      return res.status(400).json({ error: '`channelId` is required' });
+    }
+
+    const channel = await db.collection(COLL).findOne(
+      buildIdQuery(channelId),
+      { projection: { streamUrls: 1 } },
+    );
+
+    if (!channel) {
+      return res.status(404).json({ error: 'Channel not found' });
+    }
 
     const map = {};
-    for (const d of docs) {
-      map[d.url] = {
-        isDead:    d.isDead    ?? false,
-        score:     d.score     ?? 50,
-        attempts:  d.attempts  ?? 0,
-        successes: d.successes ?? 0,
+    for (const su of channel.streamUrls ?? []) {
+      if (!su?.url) continue;
+      map[su.url] = {
+        isDead:    su.isDead    ?? false,
+        score:     su.score     ?? 50,
+        attempts:  su.attempts  ?? 0,
+        successes: su.successes ?? 0,
       };
     }
 
     return res.json(map);
 
-  } catch (e) {
-    console.error('[streamHealth] GET /stream-health error:', e);
-    return res.status(500).json({ error: 'internal server error' });
+  } catch (err) {
+    console.error('[streamHealth] GET /stream-health error:', err);
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-// ─── Ensure index exists (call once at server startup) ────────────────────────
-
-async function ensureIndexes(db) {
-  await db.collection(COLL).createIndex(
-    { channelId: 1, urlHash: 1 },
-    { unique: true, name: 'channelId_urlHash_unique' },
-  );
-  console.log('[streamHealth] Index on urlStats ready');
-}
-
-module.exports = { router, ensureIndexes };
+module.exports = { router };

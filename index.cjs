@@ -2,8 +2,7 @@
 const express = require('express');
 const { MongoClient, ObjectId } = require('mongodb');
 require('dotenv').config();
-const { router: streamHealthRouter, ensureIndexes } = require('./routes/streamHealth');
-
+const { router: streamHealthRouter } = require('./routes/streamHealth');
 const { CHANNEL_REFERENCE } = require('./channelData');
 
 const app = express();
@@ -22,11 +21,10 @@ app.use(express.json());
  
 // 3. Inside your MongoClient.connect() callback, after  db = client.db(DB_NAME):
 MongoClient.connect(MONGO_URI)
-  .then(async client => {                              // add "async"
+  .then(client => {
     db = client.db(DB_NAME);
-    app.locals.db = db;                               // ← add
-    await ensureIndexes(db);                          // ← add
-    app.use('/api/channels', streamHealthRouter);     // ← add
+    app.locals.db = db;
+    app.use('/api/channels', streamHealthRouter);
     console.log('✅ Connected to MongoDB');
     db.collection(COLL_NAME).countDocuments().then(n =>
       console.log(`📺 Total documents in ${COLL_NAME}:`, n));
@@ -211,21 +209,76 @@ MongoClient.connect(MONGO_URI)
   })
   .catch(err => console.error('❌ MongoDB connection error:', err));
 
+
+  // ─── Stream URL sorter + load balancer ───────────────────────────────────────
+//
+//  Rules applied before any channel is sent to a client:
+//   1. Dead URLs (isDead: true) are stripped — never sent.
+//   2. URLs with health data are sorted by score descending.
+//   3. URLs with NO health data (never attempted) are placed after known-good
+//      ones, sorted newest-addedAt first.
+//   4. Among the top ROTATION_POOL healthy URLs, a time-based rotation cycles
+//      which one sits at position 0, spreading load evenly across requests.
+
+const ROTATION_WINDOW_MS = 60_000;   // rotate the front URL every 60 s
+const ROTATION_POOL_SIZE = 3;        // how many top URLs participate in rotation
+
+function sortAndBalanceUrls(rawUrls) {
+  // ── 1. Drop dead URLs entirely ──────────────────────────────────────────────
+  const alive = rawUrls.filter(u => !u.isDead);
+
+  // ── 2. Split into known-health vs never-attempted ───────────────────────────
+  const known   = alive.filter(u => (u.attempts ?? 0) > 0);
+  const unknown = alive.filter(u => (u.attempts ?? 0) === 0);
+
+  // ── 3. Sort known by score desc ─────────────────────────────────────────────
+  known.sort((a, b) => (b.score ?? 50) - (a.score ?? 50));
+
+  // ── 4. Sort unknown by addedAt desc (newest first) ──────────────────────────
+  unknown.sort((a, b) => {
+    const toMs = v => {
+      if (!v) return 0;
+      if (v instanceof Date)     return v.getTime();
+      if (typeof v === 'string') return new Date(v).getTime() || 0;
+      if (v.$date)               return new Date(v.$date).getTime() || 0;
+      return 0;
+    };
+    return toMs(b.addedAt) - toMs(a.addedAt);
+  });
+
+  // ── 5. Load balance: rotate among top N known URLs ──────────────────────────
+  if (known.length > 1) {
+    const poolSize = Math.min(ROTATION_POOL_SIZE, known.length);
+    const pool     = known.splice(0, poolSize);                    // detach top N
+    const slot     = Math.floor(Date.now() / ROTATION_WINDOW_MS) % poolSize;
+    const rotated  = [...pool.slice(slot), ...pool.slice(0, slot)]; // rotate
+    return [...rotated, ...known, ...unknown];
+  }
+
+  return [...known, ...unknown];
+}
+// ─────────────────────────────────────────────────────────────────────────────
 // ─── Field mapping ────────────────────────────────────────────────────────────
 function mapChannel(doc) {
-  const streamUrls = (doc.streamUrls ?? [])
-    .filter(s => s?.url)
-    .map(s => ({
-      url:         s.url,
-      source:      s.source      ?? undefined,
-      logo:        s.logo        ?? undefined,
-      group:       s.group       ?? undefined,
-      licenseType: s.licenseType ?? null,
-      licenseKey:  s.licenseKey  ?? null,
-      userAgent:   s.userAgent   ?? null,
-      httpHeaders: s.httpHeaders ?? null,
-      addedAt:     s.addedAt ? (s.addedAt.$date ?? s.addedAt) : undefined,
-    }));
+  // Sort by health + balance load BEFORE mapping to the client shape.
+  // sortAndBalanceUrls operates on the raw DB objects (which carry health fields).
+  // The client-facing map below intentionally omits health fields — the frontend
+  // fetches those separately via GET /api/channels/:id/stream-health.
+  const sortedRaw = sortAndBalanceUrls(
+    (doc.streamUrls ?? []).filter(s => s?.url)
+  );
+
+  const streamUrls = sortedRaw.map(s => ({
+    url:         s.url,
+    source:      s.source      ?? undefined,
+    logo:        s.logo        ?? undefined,
+    group:       s.group       ?? undefined,
+    licenseType: s.licenseType ?? null,
+    licenseKey:  s.licenseKey  ?? null,
+    userAgent:   s.userAgent   ?? null,
+    httpHeaders: s.httpHeaders ?? null,
+    addedAt:     s.addedAt ? (s.addedAt.$date ?? s.addedAt) : undefined,
+  }));
 
   if (streamUrls.length === 0 && doc.streamUrl) {
     streamUrls.push({ url: doc.streamUrl, source: 'legacy' });
