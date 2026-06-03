@@ -221,19 +221,6 @@ function buildFilter(userFilter = {}) {
   return { $and: [WHITELIST_FILTER, ...userClauses] };
 }
 
-// ─── Connect ──────────────────────────────────────────────────────────────────
-MongoClient.connect(MONGO_URI)
-  .then(client => {
-    db = client.db(DB_NAME);
-    console.log('✅ Connected to MongoDB');
-    db.collection(COLL_NAME).countDocuments().then(n =>
-      console.log(`📺 Total documents in ${COLL_NAME}:`, n));
-    db.collection(COLL_NAME).countDocuments(WHITELIST_FILTER).then(n =>
-      console.log(`✅ Whitelisted documents available:`, n));
-    db.collection(EPG_COLL).countDocuments().then(n =>
-      console.log(`📅 EPG records cached:`, n));
-  })
-  .catch(err => console.error('❌ MongoDB connection error:', err));
 
 
   // ─── Stream URL sorter + load balancer ───────────────────────────────────────
@@ -429,6 +416,35 @@ app.get('/groups', async (req, res) => {
   }
 });
 
+/**
+ * GET /epg/status
+ * Returns EPG sync health — how many channels have data, when last updated.
+ */
+app.get('/epg/status', async (req, res) => {
+  try {
+    const [total, withEPG, latestDoc] = await Promise.all([
+      db.collection(COLL_NAME).countDocuments(WHITELIST_FILTER),
+      db.collection(EPG_COLL).countDocuments(),
+      db.collection(EPG_COLL).findOne({}, { sort: { updatedAt: -1 }, projection: { updatedAt: 1 } }),
+    ]);
+
+    const lastSync = latestDoc?.updatedAt ?? null;
+    const ageMs    = lastSync ? Date.now() - new Date(lastSync).getTime() : null;
+
+    res.json({
+      whitelistedChannels: total,
+      channelsWithEPG:     withEPG,
+      coveragePercent:     total ? Math.round((withEPG / total) * 100) : 0,
+      lastSync,
+      ageMinutes:          ageMs !== null ? Math.round(ageMs / 60_000) : null,
+      isStale:             ageMs !== null ? ageMs > 2 * 60 * 60 * 1000 : true,
+    });
+  } catch (err) {
+    console.error('❌ /epg/status error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ════════════════════════════════════════════════════════════════════════════
 //  EPG ROUTES  (new)
 // ════════════════════════════════════════════════════════════════════════════
@@ -545,34 +561,7 @@ app.get('/epg', async (req, res) => {
   }
 });
 
-/**
- * GET /epg/status
- * Returns EPG sync health — how many channels have data, when last updated.
- */
-app.get('/epg/status', async (req, res) => {
-  try {
-    const [total, withEPG, latestDoc] = await Promise.all([
-      db.collection(COLL_NAME).countDocuments(WHITELIST_FILTER),
-      db.collection(EPG_COLL).countDocuments(),
-      db.collection(EPG_COLL).findOne({}, { sort: { updatedAt: -1 }, projection: { updatedAt: 1 } }),
-    ]);
 
-    const lastSync = latestDoc?.updatedAt ?? null;
-    const ageMs    = lastSync ? Date.now() - new Date(lastSync).getTime() : null;
-
-    res.json({
-      whitelistedChannels: total,
-      channelsWithEPG:     withEPG,
-      coveragePercent:     total ? Math.round((withEPG / total) * 100) : 0,
-      lastSync,
-      ageMinutes:          ageMs !== null ? Math.round(ageMs / 60_000) : null,
-      isStale:             ageMs !== null ? ageMs > 2 * 60 * 60 * 1000 : true,
-    });
-  } catch (err) {
-    console.error('❌ /epg/status error:', err);
-    res.status(500).json({ error: err.message });
-  }
-});
 app.get('/ping', (_req, res) => {
   res.json({ ok: true });
 });
