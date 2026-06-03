@@ -1,13 +1,39 @@
 // server.js
 const express = require('express');
 const { MongoClient, ObjectId } = require('mongodb');
+const { createServer } = require('http');
+const { WebSocketServer } = require('ws');
 require('dotenv').config();
 const { router: streamHealthRouter } = require('./routes/streamHealth');
 const { CHANNEL_REFERENCE } = require('./channelData');
 
 const app = express();
 app.use(require('cors')());
+// HTTP server wrapper (required for WebSocket upgrades)
+const server = createServer(app);
 
+// WebSocket server
+const wss = new WebSocketServer({ noServer: true });
+
+wss.on('connection', (ws) => {
+  console.log('WS connected');
+
+  ws.on('error', () => {});
+  ws.on('close', () => {
+    console.log('WS disconnected');
+  });
+});
+
+// Upgrade handler
+server.on('upgrade', (req, socket, head) => {
+  if (req.url === '/ws/pin-watch') {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws);
+    });
+  } else {
+    socket.destroy();
+  }
+});
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017';
 const DB_NAME   = 'IPTV';
 const COLL_NAME = 'channelinfo';
@@ -547,7 +573,13 @@ app.get('/epg/status', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
-
+app.get('/ping', (_req, res) => {
+  res.json({ ok: true });
+});
 // ─────────────────────────────────────────────────────────────────────────────
 
-app.listen(3000, () => console.log('🚀 Server running on port 3000'));
+const PORT = process.env.PORT || 3000;
+
+server.listen(PORT, () => {
+  console.log(`🚀 HTTP + WebSocket server running on port ${PORT}`);
+});
