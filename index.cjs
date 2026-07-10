@@ -34,7 +34,7 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
   }
 });
-const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017';
+const MONGO_URI = process.env.MONGO_URI ;
 const DB_NAME   = 'IPTV';
 const COLL_NAME = 'channelinfo';
 const EPG_COLL  = 'epgdata';          // ← NEW: EPG collection
@@ -217,8 +217,7 @@ const uniqueCount = [...new Set(CHANNEL_REFERENCE.map(c => c.name))].length;
 console.log(`📋 Whitelist built: ${uniqueCount} ref names + ${Object.keys(NAME_OVERRIDES).length} override entries`);
 
 function buildFilter(userFilter = {}) {
-  const userClauses = Object.keys(userFilter).length ? [userFilter] : [];
-  return { $and: [WHITELIST_FILTER, ...userClauses] };
+  return Object.keys(userFilter).length ? userFilter : {};
 }
 
 
@@ -404,9 +403,9 @@ app.get('/channels/:id', async (req, res) => {
 app.get('/groups', async (req, res) => {
   try {
     const coll = db.collection(COLL_NAME);
-    const [byGenre, byGroup] = await Promise.all([
-      coll.distinct('genre', WHITELIST_FILTER),
-      coll.distinct('group', WHITELIST_FILTER),
+const [byGenre, byGroup] = await Promise.all([
+      coll.distinct('genre'),
+      coll.distinct('group'),
     ]);
     const groups = [...new Set([...byGenre, ...byGroup])].filter(Boolean).sort();
     res.json(groups);
@@ -422,8 +421,8 @@ app.get('/groups', async (req, res) => {
  */
 app.get('/epg/status', async (req, res) => {
   try {
-    const [total, withEPG, latestDoc] = await Promise.all([
-      db.collection(COLL_NAME).countDocuments(WHITELIST_FILTER),
+const [total, withEPG, latestDoc] = await Promise.all([
+      db.collection(COLL_NAME).countDocuments(),
       db.collection(EPG_COLL).countDocuments(),
       db.collection(EPG_COLL).findOne({}, { sort: { updatedAt: -1 }, projection: { updatedAt: 1 } }),
     ]);
@@ -537,8 +536,8 @@ app.get('/epg', async (req, res) => {
     const skip  = (page - 1) * limit;
 
     // Get whitelisted channel IDs first
-    const whitelistDocs = await db.collection(COLL_NAME)
-      .find(WHITELIST_FILTER, { projection: { _id: 1 } })
+   const whitelistDocs = await db.collection(COLL_NAME)
+      .find({}, { projection: { _id: 1 } })
       .toArray();
     const whitelistedIds = whitelistDocs.map(d => d._id.toString());
 
