@@ -55,8 +55,12 @@ const COLL_NAME = 'channelinfo';
 const EPG_COLL  = 'epgdata';          // ← NEW: EPG collection
 
 // ─── Channel WS streaming tuning ──────────────────────────────────────────────
-const CHANNEL_BATCH_SIZE = 50;  // channels per WS batch (client can override via ?batchSize=)
-const WS_BATCH_DELAY_MS  = 50;  // pause between batches so slow TV devices aren't flooded
+// The first batch is sized to roughly one screenful so the UI paints the
+// instant it's ready — everything after that is background prefetch and can
+// use a larger batch size without hurting perceived load time.
+const CHANNEL_FIRST_BATCH_SIZE = 20;  // ~ visible tiles + small overscan buffer
+const CHANNEL_BATCH_SIZE       = 50;  // all batches after the first
+const WS_BATCH_DELAY_MS        = 50;  // pause between batches (never before the first one)
 
 let db;
 
@@ -365,10 +369,11 @@ function mapEPG(doc) {
 //    { type: 'error', message }                                — on failure
 //
 //  Query params (all optional), same semantics as GET /channels:
-//    ?group=...        filter by group/genre (regex, case-insensitive)
-//    ?search=...        filter by name (regex, case-insensitive)
-//    ?epg=true          embed EPG data per channel (adds one extra query per batch)
-//    ?batchSize=NN       override the 50-channel default (clamped 10–200)
+//    ?group=...           filter by group/genre (regex, case-insensitive)
+//    ?search=...           filter by name (regex, case-insensitive)
+//    ?epg=true             embed EPG data per channel (adds one extra query per batch)
+//    ?batchSize=NN          override the 50-channel default for batches after the first (clamped 10–200)
+//    ?firstBatchSize=NN     override the 20-channel first-batch default (clamped 5–batchSize)
 //
 function clamp(n, min, max) {
   return Math.min(max, Math.max(min, n));
@@ -402,19 +407,22 @@ async function handleChannelSync(ws, req) {
   if (query.search) {
     userFilter.name = { $regex: String(query.search), $options: 'i' };
   }
-  const includeEpg = query.epg === 'true';
-  const batchSize  = clamp(parseInt(query.batchSize, 10) || CHANNEL_BATCH_SIZE, 10, 200);
-  const filter     = buildFilter(userFilter);
+  const includeEpg    = query.epg === 'true';
+  const batchSize      = clamp(parseInt(query.batchSize, 10) || CHANNEL_BATCH_SIZE, 10, 200);
+  const firstBatchSize = clamp(parseInt(query.firstBatchSize, 10) || CHANNEL_FIRST_BATCH_SIZE, 5, batchSize);
+  const filter         = buildFilter(userFilter);
 
   const coll  = db.collection(COLL_NAME);
   const total = await coll.countDocuments(filter);
-  const totalBatches = Math.max(1, Math.ceil(total / batchSize));
+  const totalBatches = total <= firstBatchSize
+    ? 1
+    : 1 + Math.ceil((total - firstBatchSize) / batchSize);
 
   let closed = false;
   ws.on('close', () => { closed = true; });
   ws.on('error', () => { closed = true; });
 
-  safeSend(ws, { type: 'meta', total, batchSize, totalBatches });
+  safeSend(ws, { type: 'meta', total, batchSize, firstBatchSize, totalBatches });
 
   if (total === 0) {
     safeSend(ws, { type: 'done', totalSent: 0 });
@@ -422,9 +430,10 @@ async function handleChannelSync(ws, req) {
   }
 
   const cursor = coll.find(filter).batchSize(batchSize);
-  let sentCount  = 0;
-  let batchIndex = 0;
-  let pending    = [];
+  let sentCount       = 0;
+  let batchIndex      = 0;
+  let pending         = [];
+  let nextBatchTarget = firstBatchSize; // first flush fires at firstBatchSize, then switches to batchSize
 
   const flush = async () => {
     if (!pending.length) return;
@@ -445,6 +454,7 @@ async function handleChannelSync(ws, req) {
 
     // small pause so a slow TV's JS thread has time to parse + render before
     // the next chunk lands — avoids a flood of setState calls back-to-back.
+    // Never applied before the FIRST batch, so first paint is never delayed.
     if (WS_BATCH_DELAY_MS > 0) {
       await new Promise(r => setTimeout(r, WS_BATCH_DELAY_MS));
     }
@@ -454,7 +464,10 @@ async function handleChannelSync(ws, req) {
     while (await cursor.hasNext()) {
       if (closed) break;
       pending.push(await cursor.next());
-      if (pending.length >= batchSize) await flush();
+      if (pending.length >= nextBatchTarget) {
+        await flush();
+        nextBatchTarget = batchSize;
+      }
     }
     if (!closed) await flush();
 
