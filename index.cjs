@@ -1,8 +1,9 @@
-// server.js
+// server.js ( backend )
 const express = require('express');
 const { MongoClient, ObjectId } = require('mongodb');
 const { createServer } = require('http');
-const { WebSocketServer } = require('ws');
+const { WebSocketServer, WebSocket } = require('ws');
+const url = require('url');
 require('dotenv').config();
 const { router: streamHealthRouter } = require('./routes/streamHealth');
 const { CHANNEL_REFERENCE } = require('./channelData');
@@ -12,32 +13,50 @@ app.use(require('cors')());
 // HTTP server wrapper (required for WebSocket upgrades)
 const server = createServer(app);
 
-// WebSocket server
-const wss = new WebSocketServer({ noServer: true });
+// ─── WebSocket servers ────────────────────────────────────────────────────────
+// Two independent WS servers sharing one HTTP server, routed by pathname:
+//   /ws/pin-watch  → existing pin-pairing socket (unchanged behavior)
+//   /ws/channels   → NEW: streams the channel list in small batches so
+//                    low-end Google TV clients never have to buffer/parse one
+//                    giant JSON payload in a single tick.
+const wssPinWatch = new WebSocketServer({ noServer: true });
+const wssChannels = new WebSocketServer({ noServer: true });
 
-wss.on('connection', (ws) => {
-  console.log('WS connected');
-
+wssPinWatch.on('connection', (ws) => {
+  console.log('WS connected (pin-watch)');
   ws.on('error', () => {});
-  ws.on('close', () => {
-    console.log('WS disconnected');
+  ws.on('close', () => console.log('WS disconnected (pin-watch)'));
+});
+
+wssChannels.on('connection', (ws, req) => {
+  console.log('WS connected (channels)');
+  handleChannelSync(ws, req).catch((err) => {
+    console.error('❌ channel sync fatal error:', err);
+    safeSend(ws, { type: 'error', message: 'Internal server error' });
+    try { ws.close(); } catch {}
   });
 });
 
-// Upgrade handler
+// Upgrade handler — routes by pathname to the right WS server
 server.on('upgrade', (req, socket, head) => {
-  if (req.url === '/ws/pin-watch') {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws);
-    });
+  const { pathname } = url.parse(req.url);
+  if (pathname === '/ws/pin-watch') {
+    wssPinWatch.handleUpgrade(req, socket, head, (ws) => wssPinWatch.emit('connection', ws, req));
+  } else if (pathname === '/ws/channels') {
+    wssChannels.handleUpgrade(req, socket, head, (ws) => wssChannels.emit('connection', ws, req));
   } else {
     socket.destroy();
   }
 });
+
 const MONGO_URI = process.env.MONGO_URI ;
 const DB_NAME   = 'IPTV';
 const COLL_NAME = 'channelinfo';
 const EPG_COLL  = 'epgdata';          // ← NEW: EPG collection
+
+// ─── Channel WS streaming tuning ──────────────────────────────────────────────
+const CHANNEL_BATCH_SIZE = 50;  // channels per WS batch (client can override via ?batchSize=)
+const WS_BATCH_DELAY_MS  = 50;  // pause between batches so slow TV devices aren't flooded
 
 let db;
 
@@ -335,6 +354,125 @@ function mapEPG(doc) {
   };
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+//  WS /ws/channels — streaming channel sync (NEW)
+// ════════════════════════════════════════════════════════════════════════════
+//
+//  Message protocol (server → client), all JSON-stringified:
+//    { type: 'meta',  total, batchSize, totalBatches }        — sent once, first
+//    { type: 'batch', batchIndex, count, sentCount, total, data: Channel[] }
+//    { type: 'done',  totalSent }                              — sent once, last
+//    { type: 'error', message }                                — on failure
+//
+//  Query params (all optional), same semantics as GET /channels:
+//    ?group=...        filter by group/genre (regex, case-insensitive)
+//    ?search=...        filter by name (regex, case-insensitive)
+//    ?epg=true          embed EPG data per channel (adds one extra query per batch)
+//    ?batchSize=NN       override the 50-channel default (clamped 10–200)
+//
+function clamp(n, min, max) {
+  return Math.min(max, Math.max(min, n));
+}
+
+function safeSend(ws, obj) {
+  if (ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify(obj));
+    } catch (err) {
+      console.error('❌ WS send error:', err.message);
+    }
+  }
+}
+
+async function handleChannelSync(ws, req) {
+  if (!db) {
+    safeSend(ws, { type: 'error', message: 'Server not ready (DB not connected yet)' });
+    return ws.close();
+  }
+
+  const { query } = url.parse(req.url, true);
+
+  const userFilter = {};
+  if (query.group) {
+    userFilter.$or = [
+      { group: { $regex: String(query.group), $options: 'i' } },
+      { genre: { $regex: String(query.group), $options: 'i' } },
+    ];
+  }
+  if (query.search) {
+    userFilter.name = { $regex: String(query.search), $options: 'i' };
+  }
+  const includeEpg = query.epg === 'true';
+  const batchSize  = clamp(parseInt(query.batchSize, 10) || CHANNEL_BATCH_SIZE, 10, 200);
+  const filter     = buildFilter(userFilter);
+
+  const coll  = db.collection(COLL_NAME);
+  const total = await coll.countDocuments(filter);
+  const totalBatches = Math.max(1, Math.ceil(total / batchSize));
+
+  let closed = false;
+  ws.on('close', () => { closed = true; });
+  ws.on('error', () => { closed = true; });
+
+  safeSend(ws, { type: 'meta', total, batchSize, totalBatches });
+
+  if (total === 0) {
+    safeSend(ws, { type: 'done', totalSent: 0 });
+    return ws.close();
+  }
+
+  const cursor = coll.find(filter).batchSize(batchSize);
+  let sentCount  = 0;
+  let batchIndex = 0;
+  let pending    = [];
+
+  const flush = async () => {
+    if (!pending.length) return;
+    let channels = pending.map(mapChannel);
+
+    if (includeEpg) {
+      const ids     = channels.map(c => c.id);
+      const epgDocs = await db.collection(EPG_COLL).find({ channelId: { $in: ids } }).toArray();
+      const epgMap  = {};
+      for (const e of epgDocs) epgMap[e.channelId] = mapEPG(e);
+      channels = channels.map(c => ({ ...c, epg: epgMap[c.id] ?? null }));
+    }
+
+    sentCount += channels.length;
+    safeSend(ws, { type: 'batch', batchIndex, count: channels.length, sentCount, total, data: channels });
+    batchIndex += 1;
+    pending = [];
+
+    // small pause so a slow TV's JS thread has time to parse + render before
+    // the next chunk lands — avoids a flood of setState calls back-to-back.
+    if (WS_BATCH_DELAY_MS > 0) {
+      await new Promise(r => setTimeout(r, WS_BATCH_DELAY_MS));
+    }
+  };
+
+  try {
+    while (await cursor.hasNext()) {
+      if (closed) break;
+      pending.push(await cursor.next());
+      if (pending.length >= batchSize) await flush();
+    }
+    if (!closed) await flush();
+
+    if (!closed) {
+      safeSend(ws, { type: 'done', totalSent: sentCount });
+      ws.close();
+    } else {
+      console.log(`[ws/channels] client disconnected early after ${sentCount}/${total}`);
+    }
+  } catch (err) {
+    console.error('❌ channel sync stream error:', err);
+    safeSend(ws, { type: 'error', message: 'Stream failed' });
+    try { ws.close(); } catch {}
+  } finally {
+    await cursor.close().catch(() => {});
+  }
+}
+
 // ─── GET /channels ────────────────────────────────────────────────────────────
 app.get('/channels', async (req, res) => {
   try {
@@ -570,4 +708,6 @@ const PORT = process.env.PORT || 3000;
 
 server.listen(PORT, () => {
   console.log(`🚀 HTTP + WebSocket server running on port ${PORT}`);
+  console.log(`   • ws://<host>:${PORT}/ws/pin-watch`);
+  console.log(`   • ws://<host>:${PORT}/ws/channels  (streaming channel sync)`);
 });
