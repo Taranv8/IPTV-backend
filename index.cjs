@@ -248,26 +248,31 @@ function buildFilter(userFilter = {}) {
   // ─── Stream URL sorter + load balancer ───────────────────────────────────────
 //
 //  Rules applied before any channel is sent to a client:
-//   1. Dead URLs (isDead: true) are stripped — never sent.
-//   2. URLs with health data are sorted by score descending.
-//   3. URLs with NO health data (never attempted) are placed after known-good
+//   1. Confirmed-dead URLs (status: 'dead', written by the health-checker once a
+//      link has failed several checks in a row) are stripped — never sent.
+//   2. URLs with health data are sorted by healthScore descending (the
+//      EMA-smoothed 0-100 score the health-checker maintains).
+//   3. URLs never yet checked (no lastCheckedAt) are placed after known-good
 //      ones, sorted newest-addedAt first.
 //   4. Among the top ROTATION_POOL healthy URLs, a time-based rotation cycles
 //      which one sits at position 0, spreading load evenly across requests.
+//
+//  NOTE: field names below (status, healthScore, lastCheckedAt) must match
+//  whatever your stream-health worker persists onto each streamUrls[] entry.
 
 const ROTATION_WINDOW_MS = 60_000;   // rotate the front URL every 60 s
 const ROTATION_POOL_SIZE = 3;        // how many top URLs participate in rotation
 
 function sortAndBalanceUrls(rawUrls) {
-  // ── 1. Drop dead URLs entirely ──────────────────────────────────────────────
-  const alive = rawUrls.filter(u => !u.isDead);
+  // ── 1. Drop confirmed-dead URLs entirely ────────────────────────────────────
+  const alive = rawUrls.filter(u => u.status !== 'dead');
 
   // ── 2. Split into known-health vs never-attempted ───────────────────────────
-  const known   = alive.filter(u => (u.attempts ?? 0) > 0);
-  const unknown = alive.filter(u => (u.attempts ?? 0) === 0);
+  const known   = alive.filter(u => u.lastCheckedAt != null);
+  const unknown = alive.filter(u => u.lastCheckedAt == null);
 
   // ── 3. Sort known by score desc ─────────────────────────────────────────────
-  known.sort((a, b) => (b.score ?? 50) - (a.score ?? 50));
+  known.sort((a, b) => (b.healthScore ?? 50) - (a.healthScore ?? 50));
 
   // ── 4. Sort unknown by addedAt desc (newest first) ──────────────────────────
   unknown.sort((a, b) => {
