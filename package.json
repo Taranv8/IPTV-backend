@@ -4,7 +4,9 @@
   "main": "index.cjs",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node index.cjs"
+    "start": "node index.cjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
   },
   "keywords": [],
   "author": "",
@@ -16,9 +18,13 @@
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
     "fast-xml-parser": "^5.7.1",
+    "mongodb": "^7.0.0",
     "mongoose": "^9.2.3",
     "node-cron": "^4.2.1",
     "node-fetch": "^3.3.2",
     "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.170.0"
   }
 }

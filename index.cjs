@@ -1,53 +1,16 @@
 // server.js ( backend )
 const express = require('express');
 const { MongoClient, ObjectId } = require('mongodb');
-const { createServer } = require('http');
-const { WebSocketServer, WebSocket } = require('ws');
-const url = require('url');
-require('dotenv').config();
+const { AsyncLocalStorage } = require('node:async_hooks');
+const url = require('node:url');
 const { router: streamHealthRouter } = require('./routes/streamHealth');
 const { CHANNEL_REFERENCE } = require('./channelData');
 
+// Minimal stand-in for ws's WebSocket constants (worker.mjs supplies the socket)
+const WebSocket = { OPEN: 1 };
+
 const app = express();
 app.use(require('cors')());
-// HTTP server wrapper (required for WebSocket upgrades)
-const server = createServer(app);
-
-// ─── WebSocket servers ────────────────────────────────────────────────────────
-// Two independent WS servers sharing one HTTP server, routed by pathname:
-//   /ws/pin-watch  → existing pin-pairing socket (unchanged behavior)
-//   /ws/channels   → NEW: streams the channel list in small batches so
-//                    low-end Google TV clients never have to buffer/parse one
-//                    giant JSON payload in a single tick.
-const wssPinWatch = new WebSocketServer({ noServer: true });
-const wssChannels = new WebSocketServer({ noServer: true });
-
-wssPinWatch.on('connection', (ws) => {
-  console.log('WS connected (pin-watch)');
-  ws.on('error', () => {});
-  ws.on('close', () => console.log('WS disconnected (pin-watch)'));
-});
-
-wssChannels.on('connection', (ws, req) => {
-  console.log('WS connected (channels)');
-  handleChannelSync(ws, req).catch((err) => {
-    console.error('❌ channel sync fatal error:', err);
-    safeSend(ws, { type: 'error', message: 'Internal server error' });
-    try { ws.close(); } catch {}
-  });
-});
-
-// Upgrade handler — routes by pathname to the right WS server
-server.on('upgrade', (req, socket, head) => {
-  const { pathname } = url.parse(req.url);
-  if (pathname === '/ws/pin-watch') {
-    wssPinWatch.handleUpgrade(req, socket, head, (ws) => wssPinWatch.emit('connection', ws, req));
-  } else if (pathname === '/ws/channels') {
-    wssChannels.handleUpgrade(req, socket, head, (ws) => wssChannels.emit('connection', ws, req));
-  } else {
-    socket.destroy();
-  }
-});
 
 const MONGO_URI = process.env.MONGO_URI ;
 const DB_NAME   = 'IPTV';
@@ -62,27 +25,37 @@ const CHANNEL_FIRST_BATCH_SIZE = 20;  // ~ visible tiles + small overscan buffer
 const CHANNEL_BATCH_SIZE       = 50;  // all batches after the first
 const WS_BATCH_DELAY_MS        = 50;  // pause between batches (never before the first one)
 
-let db;
+// Workers can't hold a DB connection across requests, so each request opens its
+// own client. `db` is a proxy that points at the current request's connection,
+// so every existing `db.collection(...)` call below works unchanged.
+const dbStore = new AsyncLocalStorage();
+const db = new Proxy({}, {
+  get(_, prop) {
+    const real = dbStore.getStore()?.db;
+    if (!real) throw new Error('No DB connection for this request');
+    const v = real[prop];
+    return typeof v === 'function' ? v.bind(real) : v;
+  },
+});
 
- 
-// 2. Add JSON body-parser if not already present (add once, near app setup):
 app.use(express.json());
- 
-// 3. Inside your MongoClient.connect() callback, after  db = client.db(DB_NAME):
-MongoClient.connect(MONGO_URI)
-  .then(client => {
-    db = client.db(DB_NAME);
-    app.locals.db = db;
-    app.use('/api/channels', streamHealthRouter);
-    console.log('✅ Connected to MongoDB');
-    db.collection(COLL_NAME).countDocuments().then(n =>
-      console.log(`📺 Total documents in ${COLL_NAME}:`, n));
-    db.collection(COLL_NAME).countDocuments(WHITELIST_FILTER).then(n =>
-      console.log(`✅ Whitelisted documents available:`, n));
-    db.collection(EPG_COLL).countDocuments().then(n =>
-      console.log(`📅 EPG records cached:`, n));
-  })
-  .catch(err => console.error('❌ MongoDB connection error:', err));
+
+// Per-request Mongo connection (skipped for /ping)
+app.use(async (req, res, next) => {
+  if (req.path === '/ping') return next();
+  const client = new MongoClient(process.env.MONGO_URI);
+  try {
+    await client.connect();
+  } catch (err) {
+    console.error('❌ MongoDB connection error:', err);
+    return res.status(500).json({ error: 'Database unavailable' });
+  }
+  res.on('close', () => client.close().catch(() => {}));
+  dbStore.run({ db: client.db(DB_NAME) }, next);
+});
+
+app.locals.db = db;
+app.use('/api/channels', streamHealthRouter);
 // ─── Explicit name overrides ──────────────────────────────────────────────────
 const NAME_OVERRIDES = {
   // ── Hindi Entertainment ────────────────────────────────────────────────────
@@ -722,10 +695,7 @@ app.get('/ping', (_req, res) => {
 });
 // ─────────────────────────────────────────────────────────────────────────────
 
-const PORT = process.env.PORT || 3000;
+// On Workers this registers the app with the runtime instead of opening a port
+app.listen(3000);
 
-server.listen(PORT, () => {
-  console.log(`🚀 HTTP + WebSocket server running on port ${PORT}`);
-  console.log(`   • ws://<host>:${PORT}/ws/pin-watch`);
-  console.log(`   • ws://<host>:${PORT}/ws/channels  (streaming channel sync)`);
-});
+module.exports = { app, handleChannelSync, dbStore };
