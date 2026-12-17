@@ -42,7 +42,7 @@ app.use(express.json());
 
 // Per-request Mongo connection (skipped for /ping)
 app.use(async (req, res, next) => {
-  if (req.path === '/ping') return next();
+if (req.path === '/ping' || req.path === '/clearkey') return next();
   const client = new MongoClient(process.env.MONGO_URI);
   try {
     await client.connect();
@@ -694,7 +694,22 @@ app.get('/ping', (_req, res) => {
   res.json({ ok: true });
 });
 // ─────────────────────────────────────────────────────────────────────────────
+// ExoPlayer POSTs here to get ClearKey licenses.
+// ?keys=kidHex:keyHex,kidHex:keyHex
+app.all('/clearkey', (req, res) => {
+  const b64u = h => Buffer.from(h, 'hex').toString('base64')
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
+  const keys = String(req.query.keys || '')
+    .split(',')
+    .map(p => p.trim().split(':'))
+    .filter(([kid, k]) => /^[0-9a-fA-F]{32}$/.test(kid || '') && /^[0-9a-fA-F]{32}$/.test(k || ''))
+    .map(([kid, k]) => ({ kty: 'oct', kid: b64u(kid), k: b64u(k) }));
+
+  if (!keys.length) return res.status(400).json({ error: 'no valid keys' });
+  res.set('Cache-Control', 'no-store');
+  res.json({ keys, type: 'temporary' });
+});
 // On Workers this registers the app with the runtime instead of opening a port
 app.listen(3000);
 
